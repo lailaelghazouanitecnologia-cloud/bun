@@ -230,6 +230,15 @@ pub const Lexer = struct {
             return .{ .kind = .variable, .text = self.input[start..self.pos], .pos = start };
         }
 
+        // Special parameters: $? $$ $# $0-$9
+        switch (self.input[self.pos]) {
+            '?', '$', '#', '0'...'9' => {
+                self.pos += 1;
+                return .{ .kind = .variable, .text = self.input[start..self.pos], .pos = start };
+            },
+            else => {},
+        }
+
         // $VAR - simple variable
         while (self.pos < self.input.len) {
             const c = self.input[self.pos];
@@ -361,71 +370,3 @@ pub const Lexer = struct {
         return 0;
     }
 };
-
-// ============ TESTS ============
-
-test "tokenize simple command" {
-    var lexer = Lexer.init(std.testing.allocator, "echo hello world");
-    defer lexer.deinit();
-
-    const tokens = try lexer.tokenize();
-    try std.testing.expectEqual(@as(usize, 4), tokens.len);
-    try std.testing.expectEqual(Token.Kind.word, tokens[0].kind);
-    try std.testing.expectEqualStrings("echo", tokens[0].text);
-}
-
-test "tokenize pipe" {
-    var lexer = Lexer.init(std.testing.allocator, "ls | grep foo");
-    defer lexer.deinit();
-
-    const tokens = try lexer.tokenize();
-    try std.testing.expectEqual(@as(usize, 5), tokens.len);
-    try std.testing.expectEqual(Token.Kind.pipe, tokens[1].kind);
-}
-
-test "tokenize variable" {
-    var lexer = Lexer.init(std.testing.allocator, "echo $HOME ${PATH}");
-    defer lexer.deinit();
-
-    const tokens = try lexer.tokenize();
-    try std.testing.expectEqual(Token.Kind.variable, tokens[1].kind);
-    try std.testing.expectEqualStrings("$HOME", tokens[1].text);
-    try std.testing.expectEqual(Token.Kind.variable, tokens[2].kind);
-    try std.testing.expectEqualStrings("${PATH}", tokens[2].text);
-}
-
-test "tokenize redirect" {
-    var lexer = Lexer.init(std.testing.allocator, "echo hello > out.txt 2>&1");
-    defer lexer.deinit();
-
-    const tokens = try lexer.tokenize();
-    try std.testing.expectEqual(Token.Kind.redirect_out, tokens[2].kind);
-    try std.testing.expectEqual(Token.Kind.redirect_fd, tokens[4].kind);
-}
-
-test "tokenize glob" {
-    var lexer = Lexer.init(std.testing.allocator, "ls *.zig src/*.zig");
-    defer lexer.deinit();
-
-    const tokens = try lexer.tokenize();
-    try std.testing.expectEqual(Token.Kind.glob, tokens[1].kind);
-    try std.testing.expectEqual(Token.Kind.glob, tokens[2].kind);
-}
-
-test "tokenize string" {
-    var lexer = Lexer.init(std.testing.allocator, "echo \"hello world\" 'raw'");
-    defer lexer.deinit();
-
-    const tokens = try lexer.tokenize();
-    try std.testing.expectEqual(Token.Kind.string, tokens[1].kind);
-    try std.testing.expectEqual(Token.Kind.raw_string, tokens[2].kind);
-}
-
-test "tokenize operators" {
-    var lexer = Lexer.init(std.testing.allocator, "cmd1 && cmd2 || cmd3");
-    defer lexer.deinit();
-
-    const tokens = try lexer.tokenize();
-    try std.testing.expectEqual(Token.Kind.and_op, tokens[1].kind);
-    try std.testing.expectEqual(Token.Kind.or_op, tokens[3].kind);
-}

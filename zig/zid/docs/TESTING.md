@@ -2,7 +2,7 @@
 
 ## Estado Actual
 
-✅ **155/155 tests pasan** (Zig 0.14.0)
+✅ **218/218 tests pasan** (Zig 0.14.0), sin fugas de memoria
 
 ```bash
 # Ejecutar tests
@@ -30,6 +30,7 @@ test/
 ├── capsules_test.zig          # Capsules system
 ├── patches_test.zig           # Patches system
 ├── framework_test.zig         # Transpiler framework
+├── shell_test.zig             # Shell: lexer, parser, builtins, intérprete, completions
 ├── misc_test.zig              # Core patterns (Maybe, collections)
 ├── apps_test.zig              # Apps registry
 ├── update_test.zig            # Self-update
@@ -111,6 +112,23 @@ test/
 | pipeline: Pipeline struct | name, stages |
 | metadata: SourceLocation | file, line, column |
 | metadata: Diagnostic | severity, message, location |
+
+### Shell (shell_test.zig)
+
+42 tests con `std.testing.allocator`: cualquier fuga de memoria hace fallar el test.
+
+| Área | Qué se prueba |
+|------|---------------|
+| Lexer | palabras, pipes, `$VAR`/`${VAR}`/`$?`, redirects, globs, strings, operadores |
+| Parser | una palabra por token, pipelines, redirects, `&&`/`\|\|`, `;`, strings |
+| Builtins | registro, `echo` vía `Context` |
+| Intérprete | echo, pipes, variables, `export`, `$?`, `&&`/`\|\|`, `;`, backticks, comando externo, exit 127, `>`/`>>`, globs ordenados, `cd` |
+| API | `exec`, `run`, `system`, `hasCommand` |
+| Completions | bash/zsh/fish incluyen todos los comandos de `zid` |
+
+`Interpreter.exec` devuelve un `ExecResult` propiedad del llamador: liberar con `result.deinit(allocator)`.
+
+**Aún no soportado** (no hay tests): `$(...)` (usar backticks), redirects `<`, `2>`, `&>` y `2>&1` (se parsean pero el intérprete los ignora), ejecución en segundo plano con `&`.
 
 ### CLI (cli_test.zig)
 | Test | Descripción |

@@ -28,6 +28,10 @@ pub const Interpreter = struct {
     cwd: []const u8,
     last_exit_code: ExitCode = 0,
 
+    /// Arena for per-exec temporaries (tokens, AST, expansions, child output).
+    /// Set only while `exec` runs; freed when `exec` returns.
+    arena: ?*std.heap.ArenaAllocator = null,
+
     // Output buffers
     stdout: std.ArrayList(u8),
     stderr: std.ArrayList(u8),
@@ -62,30 +66,43 @@ pub const Interpreter = struct {
         self.stderr.deinit();
     }
 
-    /// Execute a shell command string
+    /// Execute a shell command string.
+    /// The returned stdout/stderr are owned by the caller: call `result.deinit(allocator)`.
     pub fn exec(self: *Interpreter, input: []const u8) !ExecResult {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        self.arena = &arena;
+        defer self.arena = null;
+
         // Reset output buffers
         self.stdout.clearRetainingCapacity();
         self.stderr.clearRetainingCapacity();
 
-        // Tokenize
-        var lexer = Lexer.init(self.allocator, input);
-        defer lexer.deinit();
-        const tokens = try lexer.tokenize();
+        self.last_exit_code = try self.runScript(input);
 
-        // Parse
-        var parser = Parser.init(self.allocator, tokens);
-        defer parser.deinit();
-        const script = try parser.parse();
-
-        // Execute
-        self.last_exit_code = try self.execScript(script);
-
+        const out = try self.allocator.dupe(u8, self.stdout.items);
+        errdefer self.allocator.free(out);
         return .{
             .exit_code = self.last_exit_code,
-            .stdout = try self.allocator.dupe(u8, self.stdout.items),
+            .stdout = out,
             .stderr = try self.allocator.dupe(u8, self.stderr.items),
         };
+    }
+
+    /// Allocator for temporaries; only valid inside `exec`.
+    fn tmp(self: *Interpreter) std.mem.Allocator {
+        return self.arena.?.allocator();
+    }
+
+    /// Tokenize, parse and execute `input`, writing into self.stdout/self.stderr.
+    fn runScript(self: *Interpreter, input: []const u8) !ExitCode {
+        var lexer = Lexer.init(self.tmp(), input);
+        const tokens = try lexer.tokenize();
+
+        var parser = Parser.init(self.tmp(), tokens);
+        const script = try parser.parse();
+
+        return try self.execScript(script);
     }
 
     fn execScript(self: *Interpreter, script: Node.Script) !ExitCode {
@@ -100,6 +117,7 @@ pub const Interpreter = struct {
 
     fn execStatement(self: *Interpreter, stmt: Node.Statement) !ExitCode {
         var exit_code = try self.execPipeline(stmt.pipeline);
+        self.last_exit_code = exit_code;
 
         // Handle chained commands (&&, ||)
         var chain = stmt.next;
@@ -111,6 +129,7 @@ pub const Interpreter = struct {
 
             if (should_run) {
                 exit_code = try self.execPipeline(c.pipeline);
+                self.last_exit_code = exit_code;
             }
 
             chain = c.next;
@@ -140,7 +159,7 @@ pub const Interpreter = struct {
             }
 
             // Pass stdout to next command
-            prev_output = try self.allocator.dupe(u8, self.stdout.items);
+            prev_output = try self.tmp().dupe(u8, self.stdout.items);
             self.stdout.clearRetainingCapacity();
         }
 
@@ -151,13 +170,7 @@ pub const Interpreter = struct {
         if (cmd.words.len == 0) return 0;
 
         // Expand all words
-        var expanded_args = std.ArrayList([]const u8).init(self.allocator);
-        defer {
-            for (expanded_args.items) |arg| {
-                self.allocator.free(arg);
-            }
-            expanded_args.deinit();
-        }
+        var expanded_args = std.ArrayList([]const u8).init(self.tmp());
 
         for (cmd.words) |word| {
             const expanded = try self.expandWord(word);
@@ -201,7 +214,7 @@ pub const Interpreter = struct {
         // Handle output redirect
         if (output_file) |path| {
             const resolved = if (std.fs.path.isAbsolute(path)) path else blk: {
-                break :blk try std.fs.path.join(self.allocator, &.{ self.cwd, path });
+                break :blk try std.fs.path.join(self.tmp(), &.{ self.cwd, path });
             };
 
             const file = fs.createFileAbsolute(resolved, .{
@@ -230,41 +243,28 @@ pub const Interpreter = struct {
     fn execBuiltin(self: *Interpreter, name: []const u8, args: []const []const u8, stdin: ?[]const u8) !builtins.BuiltinResult {
         const b = builtins.get(name) orelse return builtins.BuiltinResult.err(127, "command not found\n");
 
-        var ctx = builtins.Context.init(self.allocator, args, &self.env, self.cwd);
+        // Context buffers live in the per-exec arena, so the returned slices
+        // stay valid until `exec` returns.
+        var ctx = builtins.Context.init(self.tmp(), args, &self.env, self.cwd);
         ctx.stdin = stdin;
+        const result = b.func(&ctx);
 
-        // Handle cd specially - it modifies interpreter state
-        if (std.mem.eql(u8, name, "cd")) {
-            const result = b.func(&ctx);
-            // Copy stdout/stderr before ctx is deinitialized
-            const stdout_copy = try self.allocator.dupe(u8, result.stdout);
-            const stderr_copy = try self.allocator.dupe(u8, result.stderr);
-            ctx.deinit();
-
-            if (result.exit_code == 0) {
-                // Update cwd
-                var buf: [std.fs.max_path_bytes]u8 = undefined;
-                if (posix.getcwd(&buf)) |new_cwd| {
-                    self.allocator.free(self.cwd);
-                    self.cwd = self.allocator.dupe(u8, new_cwd) catch self.cwd;
-                } else |_| {}
-            }
-            return .{ .exit_code = result.exit_code, .stdout = stdout_copy, .stderr = stderr_copy };
+        // cd modifies interpreter state
+        if (std.mem.eql(u8, name, "cd") and result.exit_code == 0) {
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            if (posix.getcwd(&buf)) |new_cwd| {
+                const owned = try self.allocator.dupe(u8, new_cwd);
+                self.allocator.free(self.cwd);
+                self.cwd = owned;
+            } else |_| {}
         }
 
-        const result = b.func(&ctx);
-        // Copy stdout/stderr before ctx is deinitialized
-        const stdout_copy = try self.allocator.dupe(u8, result.stdout);
-        const stderr_copy = try self.allocator.dupe(u8, result.stderr);
-        ctx.deinit();
-
-        return .{ .exit_code = result.exit_code, .stdout = stdout_copy, .stderr = stderr_copy };
+        return result;
     }
 
     fn execExternal(self: *Interpreter, program: []const u8, args: []const []const u8, stdin: ?[]const u8) !builtins.BuiltinResult {
         // Build argv
-        var argv = std.ArrayList([]const u8).init(self.allocator);
-        defer argv.deinit();
+        var argv = std.ArrayList([]const u8).init(self.tmp());
 
         try argv.append(program);
         for (args) |arg| {
@@ -272,7 +272,7 @@ pub const Interpreter = struct {
         }
 
         // Create child process
-        var child = std.process.Child.init(argv.items, self.allocator);
+        var child = std.process.Child.init(argv.items, self.tmp());
         child.cwd = self.cwd;
         child.stdout_behavior = .Pipe;
         child.stderr_behavior = .Pipe;
@@ -282,7 +282,7 @@ pub const Interpreter = struct {
         }
 
         child.spawn() catch |e| {
-            return builtins.BuiltinResult.err(127, try std.fmt.allocPrint(self.allocator, "{s}: command not found ({any})\n", .{ program, e }));
+            return builtins.BuiltinResult.err(127, try std.fmt.allocPrint(self.tmp(), "{s}: command not found ({any})\n", .{ program, e }));
         };
 
         // Write stdin if provided
@@ -295,17 +295,27 @@ pub const Interpreter = struct {
 
         // Read output
         const stdout_data = if (child.stdout) |pipe|
-            pipe.reader().readAllAlloc(self.allocator, 10 * 1024 * 1024) catch ""
+            pipe.reader().readAllAlloc(self.tmp(), 10 * 1024 * 1024) catch ""
         else
             "";
 
         const stderr_data = if (child.stderr) |pipe|
-            pipe.reader().readAllAlloc(self.allocator, 10 * 1024 * 1024) catch ""
+            pipe.reader().readAllAlloc(self.tmp(), 10 * 1024 * 1024) catch ""
         else
             "";
 
-        const term = child.wait() catch {
-            return builtins.BuiltinResult.err(1, "failed to wait for process\n");
+        // On POSIX, Zig reports execve failures (e.g. missing binary) from wait()
+        const term = child.wait() catch |e| {
+            const code: u8 = switch (e) {
+                error.FileNotFound => 127,
+                error.AccessDenied, error.InvalidExe => 126,
+                else => 1,
+            };
+            const msg = if (code == 127)
+                try std.fmt.allocPrint(self.tmp(), "{s}: command not found\n", .{program})
+            else
+                try std.fmt.allocPrint(self.tmp(), "{s}: {s}\n", .{ program, @errorName(e) });
+            return builtins.BuiltinResult.err(code, msg);
         };
 
         const exit_code: u8 = switch (term) {
@@ -324,11 +334,10 @@ pub const Interpreter = struct {
     // ============ EXPANSION ============
 
     fn expandWord(self: *Interpreter, word: Node.Word) ![]const []const u8 {
-        var result = std.ArrayList([]const u8).init(self.allocator);
+        var result = std.ArrayList([]const u8).init(self.tmp());
 
         // First, build the string with variable expansion
-        var buf = std.ArrayList(u8).init(self.allocator);
-        defer buf.deinit();
+        var buf = std.ArrayList(u8).init(self.tmp());
 
         var has_glob = false;
 
@@ -389,8 +398,7 @@ pub const Interpreter = struct {
 
         // Special variables
         if (std.mem.eql(u8, name, "?")) {
-            var buf: [16]u8 = undefined;
-            return std.fmt.bufPrint(&buf, "{d}", .{self.last_exit_code}) catch "0";
+            return std.fmt.allocPrint(self.tmp(), "{d}", .{self.last_exit_code}) catch "0";
         }
         if (std.mem.eql(u8, name, "$")) {
             return "0"; // PID placeholder
@@ -401,7 +409,7 @@ pub const Interpreter = struct {
 
     fn expandQuoted(self: *Interpreter, text: []const u8) []const u8 {
         // Expand variables inside double quotes
-        var result = std.ArrayList(u8).init(self.allocator);
+        var result = std.ArrayList(u8).init(self.tmp());
 
         var i: usize = 0;
         while (i < text.len) {
@@ -436,11 +444,20 @@ pub const Interpreter = struct {
     }
 
     fn expandSubstitution(self: *Interpreter, cmd: []const u8) error{SubstitutionError}![]const u8 {
-        // Execute command and capture output
-        const result = self.exec(cmd) catch return error.SubstitutionError;
+        // Run in isolated output buffers so the outer command's output is kept
+        const saved_out = self.stdout;
+        const saved_err = self.stderr;
+        self.stdout = std.ArrayList(u8).init(self.tmp());
+        self.stderr = std.ArrayList(u8).init(self.tmp());
+        defer {
+            self.stdout = saved_out;
+            self.stderr = saved_err;
+        }
+
+        self.last_exit_code = self.runScript(cmd) catch return error.SubstitutionError;
 
         // Trim trailing newline
-        var output = result.stdout;
+        var output = self.stdout.items;
         while (output.len > 0 and output[output.len - 1] == '\n') {
             output = output[0 .. output.len - 1];
         }
@@ -449,12 +466,12 @@ pub const Interpreter = struct {
     }
 
     fn expandGlob(self: *Interpreter, pattern: []const u8) ![]const []const u8 {
-        var results = std.ArrayList([]const u8).init(self.allocator);
+        var results = std.ArrayList([]const u8).init(self.tmp());
 
         // Simple glob matching
         const resolved_dir = if (std.fs.path.dirname(pattern)) |d| blk: {
             if (std.fs.path.isAbsolute(d)) break :blk d;
-            break :blk try std.fs.path.join(self.allocator, &.{ self.cwd, d });
+            break :blk try std.fs.path.join(self.tmp(), &.{ self.cwd, d });
         } else self.cwd;
 
         const file_pattern = std.fs.path.basename(pattern);
@@ -467,7 +484,7 @@ pub const Interpreter = struct {
         var iter = dir.iterate();
         while (iter.next() catch null) |entry| {
             if (globMatch(file_pattern, entry.name)) {
-                const full_path = try std.fs.path.join(self.allocator, &.{ resolved_dir, entry.name });
+                const full_path = try std.fs.path.join(self.tmp(), &.{ resolved_dir, entry.name });
                 try results.append(full_path);
             }
         }
@@ -484,7 +501,7 @@ pub const Interpreter = struct {
 };
 
 /// Simple glob pattern matching
-fn globMatch(pattern: []const u8, text: []const u8) bool {
+pub fn globMatch(pattern: []const u8, text: []const u8) bool {
     var pi: usize = 0;
     var ti: usize = 0;
     var star_pi: ?usize = null;
@@ -524,6 +541,12 @@ pub const ExecResult = struct {
     exit_code: ExitCode,
     stdout: []const u8,
     stderr: []const u8,
+
+    /// Free the output buffers returned by `Interpreter.exec`.
+    pub fn deinit(self: ExecResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.stdout);
+        allocator.free(self.stderr);
+    }
 };
 
 // ============ REPL ============
@@ -561,6 +584,8 @@ pub fn repl(allocator: std.mem.Allocator) !void {
             continue;
         };
 
+        defer result.deinit(allocator);
+
         // Print output
         if (result.stdout.len > 0) {
             stdout.writer().writeAll(result.stdout) catch {};
@@ -569,61 +594,4 @@ pub fn repl(allocator: std.mem.Allocator) !void {
             std.io.getStdErr().writer().writeAll(result.stderr) catch {};
         }
     }
-}
-
-// ============ TESTS ============
-
-test "glob match" {
-    try std.testing.expect(globMatch("*.zig", "test.zig"));
-    try std.testing.expect(globMatch("*.zig", "foo.zig"));
-    try std.testing.expect(!globMatch("*.zig", "test.txt"));
-    try std.testing.expect(globMatch("test?.zig", "test1.zig"));
-    try std.testing.expect(globMatch("*", "anything"));
-    try std.testing.expect(globMatch("foo*bar", "fooxyzbar"));
-}
-
-test "simple command" {
-    var interp = try Interpreter.init(std.testing.allocator);
-    defer interp.deinit();
-
-    const result = try interp.exec("echo hello");
-    try std.testing.expectEqual(@as(u8, 0), result.exit_code);
-    try std.testing.expectEqualStrings("hello\n", result.stdout);
-}
-
-test "pipe" {
-    var interp = try Interpreter.init(std.testing.allocator);
-    defer interp.deinit();
-
-    const result = try interp.exec("echo hello | cat");
-    try std.testing.expectEqual(@as(u8, 0), result.exit_code);
-    try std.testing.expectEqualStrings("hello\n", result.stdout);
-}
-
-test "variable expansion" {
-    var interp = try Interpreter.init(std.testing.allocator);
-    defer interp.deinit();
-
-    try interp.env.put("TEST_VAR", "hello");
-    const result = try interp.exec("echo $TEST_VAR");
-    try std.testing.expectEqualStrings("hello\n", result.stdout);
-}
-
-test "chain and" {
-    var interp = try Interpreter.init(std.testing.allocator);
-    defer interp.deinit();
-
-    const result = try interp.exec("true && echo yes");
-    try std.testing.expectEqualStrings("yes\n", result.stdout);
-
-    const result2 = try interp.exec("false && echo yes");
-    try std.testing.expectEqualStrings("", result2.stdout);
-}
-
-test "chain or" {
-    var interp = try Interpreter.init(std.testing.allocator);
-    defer interp.deinit();
-
-    const result = try interp.exec("false || echo fallback");
-    try std.testing.expectEqualStrings("fallback\n", result.stdout);
 }

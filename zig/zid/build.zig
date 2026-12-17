@@ -57,6 +57,7 @@ pub fn build(b: *std.Build) void {
         "test/misc_test.zig",
         "test/apps_test.zig",
         "test/framework_test.zig",
+        "test/shell_test.zig",
         // Unit tests
         "test/unit/versions_test.zig",
         "test/unit/resolver_test.zig",

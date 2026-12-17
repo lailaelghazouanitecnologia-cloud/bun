@@ -18,6 +18,7 @@
 //! defer shell.deinit();
 //!
 //! const result = try shell.exec("ls -la | grep .zig");
+//! defer result.deinit(allocator);
 //! print("{s}", .{result.stdout});
 //!
 //! // Run interactive REPL
@@ -56,17 +57,20 @@ pub const installCompletions = completions.install;
 
 // ============ CONVENIENCE API ============
 
-/// Execute a shell command and return the result
+/// Execute a shell command and return the result.
+/// Caller owns the output: call `result.deinit(allocator)`.
 pub fn exec(allocator: std.mem.Allocator, cmd: []const u8) !ExecResult {
     var interp = try Interpreter.init(allocator);
     defer interp.deinit();
     return try interp.exec(cmd);
 }
 
-/// Run a command, check for success, return stdout
+/// Run a command, check for success, return stdout (caller owns it)
 pub fn run(allocator: std.mem.Allocator, cmd: []const u8) ![]const u8 {
     const result = try exec(allocator, cmd);
+    allocator.free(result.stderr);
     if (result.exit_code != 0) {
+        allocator.free(result.stdout);
         return error.CommandFailed;
     }
     return result.stdout;
@@ -75,6 +79,7 @@ pub fn run(allocator: std.mem.Allocator, cmd: []const u8) ![]const u8 {
 /// Run a command silently, just return exit code
 pub fn system(allocator: std.mem.Allocator, cmd: []const u8) !u8 {
     const result = try exec(allocator, cmd);
+    defer result.deinit(allocator);
     return result.exit_code;
 }
 
@@ -108,35 +113,4 @@ pub fn cwd(allocator: std.mem.Allocator) ![]const u8 {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = std.posix.getcwd(&buf) catch return error.CwdError;
     return allocator.dupe(u8, path);
-}
-
-// ============ TESTS ============
-
-test {
-    _ = lexer;
-    _ = parser;
-    _ = builtins;
-    _ = interpreter;
-    _ = completions;
-}
-
-test "exec simple command" {
-    const result = try exec(std.testing.allocator, "echo test");
-    defer std.testing.allocator.free(result.stdout);
-    defer std.testing.allocator.free(result.stderr);
-
-    try std.testing.expectEqual(@as(u8, 0), result.exit_code);
-    try std.testing.expectEqualStrings("test\n", result.stdout);
-}
-
-test "run returns stdout" {
-    const output = try run(std.testing.allocator, "echo hello");
-    defer std.testing.allocator.free(output);
-
-    try std.testing.expectEqualStrings("hello\n", output);
-}
-
-test "hasCommand" {
-    try std.testing.expect(hasCommand(std.testing.allocator, "echo")); // builtin
-    try std.testing.expect(hasCommand(std.testing.allocator, "cd")); // builtin
 }

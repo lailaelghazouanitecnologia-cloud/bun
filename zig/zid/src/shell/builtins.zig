@@ -717,8 +717,20 @@ fn wc(ctx: *Context) BuiltinResult {
 }
 
 fn sort(ctx: *Context) BuiltinResult {
-    const input = if (ctx.args.len > 0) blk: {
-        const path = ctx.args[0];
+    var reverse = false;
+    var file_arg: ?[]const u8 = null;
+    for (ctx.args) |arg| {
+        if (std.mem.eql(u8, arg, "-r")) {
+            reverse = true;
+        } else if (arg.len > 1 and arg[0] == '-') {
+            ctx.printErr("sort: unsupported option '{s}'\n", .{arg});
+            return .{ .exit_code = 2, .stdout = "", .stderr = ctx.stderr.items };
+        } else {
+            file_arg = arg;
+        }
+    }
+
+    const input = if (file_arg) |path| blk: {
         const resolved = if (std.fs.path.isAbsolute(path)) path else (std.fs.path.join(ctx.allocator, &.{ ctx.cwd, path }) catch path);
         const file = fs.openFileAbsolute(resolved, .{}) catch {
             ctx.printErr("sort: {s}: No such file\n", .{path});
@@ -741,6 +753,8 @@ fn sort(ctx: *Context) BuiltinResult {
             return std.mem.lessThan(u8, a, b);
         }
     }.lessThan);
+
+    if (reverse) std.mem.reverse([]const u8, lines_list.items);
 
     for (lines_list.items) |line| {
         ctx.writeLine(line);
@@ -791,29 +805,4 @@ fn grep(ctx: *Context) BuiltinResult {
     }
 
     return .{ .exit_code = if (found) 0 else 1, .stdout = ctx.stdout.items, .stderr = "" };
-}
-
-// ============ TESTS ============
-
-test "echo builtin" {
-    var env_map = std.process.EnvMap.init(std.testing.allocator);
-    defer env_map.deinit();
-
-    var ctx = Context.init(std.testing.allocator, &.{ "hello", "world" }, &env_map, "/tmp");
-    defer ctx.deinit();
-
-    const result = echo(&ctx);
-    try std.testing.expectEqual(@as(u8, 0), result.exit_code);
-    try std.testing.expectEqualStrings("hello world\n", result.stdout);
-}
-
-test "pwd builtin" {
-    var env_map = std.process.EnvMap.init(std.testing.allocator);
-    defer env_map.deinit();
-
-    var ctx = Context.init(std.testing.allocator, &.{}, &env_map, "/tmp");
-    defer ctx.deinit();
-
-    const result = pwd(&ctx);
-    try std.testing.expectEqual(@as(u8, 0), result.exit_code);
 }
